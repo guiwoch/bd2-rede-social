@@ -13,4 +13,5 @@ st.sidebar.caption("Fonte: Bluesky Social Dataset (Failla & Rossetti, 2024), com
 
 st.navigation([
     st.Page("paginas/visao_geral.py", title="Visão geral", default=True),
+    st.Page("paginas/atividade.py", title="Atividade"),
 ]).run()
