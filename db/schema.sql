@@ -50,3 +50,59 @@ CREATE TABLE Tweet (
     CHECK (NOT (tweet_respondido_id IS NOT NULL AND tweet_original_id IS NOT NULL))
 );
 
+-- ================= GENERALIZAÇÃO/ESPECIALIZAÇÃO DE TWEET =================
+
+CREATE TABLE Tweet_Midia (
+    tweet_id            INT PRIMARY KEY,
+    FOREIGN KEY (tweet_id) REFERENCES Tweet(id) ON DELETE CASCADE
+);
+
+CREATE TABLE Tweet_Enquete (
+    tweet_id            INT PRIMARY KEY,
+    data_criacao        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    data_expirar        TIMESTAMP NOT NULL,
+    texto_enquete       VARCHAR(280),
+    FOREIGN KEY (tweet_id) REFERENCES Tweet(id) ON DELETE CASCADE,
+    CHECK (data_expirar > data_criacao)
+);
+
+-- ================= ENTIDADES FRACAS =================
+
+CREATE TABLE Opcao (
+    tweet_enquete_id    INT,
+    texto_opcao         VARCHAR(100),
+    quantidade_votos    INT NOT NULL DEFAULT 0 CHECK (quantidade_votos >= 0),
+    posicao             INT NOT NULL CHECK (posicao > 0),
+    PRIMARY KEY (tweet_enquete_id, texto_opcao),
+    FOREIGN KEY (tweet_enquete_id) REFERENCES Tweet_Enquete(tweet_id) ON DELETE CASCADE
+);
+
+CREATE TABLE Imagem (
+    tweet_midia_id      INT,
+
+     posicao_no_tweet    INT,
+     url                 VARCHAR(255) NOT NULL,
+     tamanho_kb          INT CHECK (tamanho_kb > 0),
+     resolucao           VARCHAR(20),
+     PRIMARY KEY (tweet_midia_id, posicao_no_tweet),
+     FOREIGN KEY (tweet_midia_id) REFERENCES Tweet_Midia(tweet_id) ON DELETE CASCADE
+);
+
+CREATE TABLE Video (
+    tweet_midia_id      INT,
+    posicao_no_tweet    INT,
+    url                 VARCHAR(255) NOT NULL,
+    tamanho_kb          INT CHECK (tamanho_kb > 0),
+    duracao_s           INT CHECK (duracao_s > 0),
+    PRIMARY KEY (tweet_midia_id, posicao_no_tweet),
+    FOREIGN KEY (tweet_midia_id) REFERENCES Tweet_Midia(tweet_id) ON DELETE CASCADE
+);
+
+CREATE TABLE Mencao (
+    tweet_id            INT,
+    texto_hashtag       VARCHAR(140),
+    PRIMARY KEY (tweet_id, texto_hashtag),
+    FOREIGN KEY (tweet_id) REFERENCES Tweet(id) ON DELETE CASCADE,
+    FOREIGN KEY (texto_hashtag) REFERENCES Hashtag(texto) ON DELETE CASCADE
+);
+
