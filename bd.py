@@ -61,3 +61,28 @@ def exige_dados(p):
         st.stop()
 
 
+def numero(valor, casas=0):
+    """Formata no padrão brasileiro: 12.345 e 12,5."""
+    if valor is None or pd.isna(valor):
+        return "-"
+    texto = f"{valor:,.{casas}f}"
+    return texto.replace(",", "§").replace(".", ",").replace("§", ".")
+
+
+def indicadores(itens):
+    """Linha de indicadores: lista de (rótulo, valor já formatado)."""
+    for coluna, (rotulo, valor) in zip(st.columns(len(itens)), itens):
+        coluna.metric(rotulo, valor)
+
+
+def tabela(df):
+    """Tabela com números no padrão brasileiro; a ordenação usa os valores originais."""
+    estilo = df.style.format(thousands=".", decimal=",", precision=1, na_rep="-")
+    st.dataframe(estilo, hide_index=True, width="stretch", height="content" if len(df) <= 20 else 460)
+
+
+def ver_tabela(df, titulo="Ver dados em tabela"):
+    with st.expander(titulo):
+        tabela(df)
+
+
