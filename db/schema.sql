@@ -162,3 +162,25 @@ CREATE INDEX idx_hashtag_tendencia ON Hashtag (nome_tendencia);
 CREATE INDEX idx_curte_tweet ON Curte (tweet_id);
 CREATE INDEX idx_segue_seguido ON Segue (seguido_handle);
 
+-- ================= VISÕES =================
+
+-- Post com tipo, engajamento e campos de tempo derivados, usados pelas consultas do painel.
+CREATE VIEW vw_post AS
+SELECT t.id, t.texto, t.data_publicado, t.conta_handle,
+       t.total_curtidas, t.total_reposts, t.total_respostas,
+       t.total_curtidas + t.total_reposts + t.total_respostas AS engajamento,
+       CASE WHEN t.tweet_respondido_id IS NOT NULL THEN 'Resposta'
+            WHEN t.tweet_original_id IS NOT NULL THEN 'Citação'
+            ELSE 'Original' END AS tipo,
+       EXTRACT(ISODOW FROM t.data_publicado)::int AS dia_semana,
+       EXTRACT(HOUR FROM t.data_publicado)::int AS hora,
+       date_trunc('week', t.data_publicado)::date AS semana,
+       char_length(t.texto) AS tamanho
+FROM Tweet t;
+
+-- Uma linha por post e assunto; o post conta uma vez mesmo com várias hashtags do assunto.
+CREATE VIEW vw_post_assunto AS
+SELECT DISTINCT h.nome_tendencia AS assunto, m.tweet_id
+FROM Mencao m
+JOIN Hashtag h ON h.texto = m.texto_hashtag
+WHERE h.nome_tendencia IS NOT NULL;
