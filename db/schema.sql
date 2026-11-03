@@ -152,3 +152,13 @@ CREATE TABLE Menciona (
      FOREIGN KEY (tweet_id) REFERENCES Tweet(id) ON DELETE CASCADE
 );
 
+-- ================= ÍNDICES =================
+
+CREATE INDEX idx_tweet_data ON Tweet (data_publicado);
+CREATE INDEX idx_tweet_conta ON Tweet (conta_handle);
+CREATE INDEX idx_tweet_respondido ON Tweet (tweet_respondido_id);
+CREATE INDEX idx_mencao_hashtag ON Mencao (texto_hashtag);
+CREATE INDEX idx_hashtag_tendencia ON Hashtag (nome_tendencia);
+CREATE INDEX idx_curte_tweet ON Curte (tweet_id);
+CREATE INDEX idx_segue_seguido ON Segue (seguido_handle);
+
