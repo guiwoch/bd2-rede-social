@@ -106,3 +106,49 @@ CREATE TABLE Mencao (
     FOREIGN KEY (texto_hashtag) REFERENCES Hashtag(texto) ON DELETE CASCADE
 );
 
+-- ================= RELACIONAMENTOS N:M =================
+
+CREATE TABLE Segue (
+    seguidor_handle     VARCHAR(50),
+    seguido_handle      VARCHAR(50),
+    PRIMARY KEY (seguidor_handle, seguido_handle),
+    FOREIGN KEY (seguidor_handle) REFERENCES Conta(handle) ON DELETE CASCADE,
+    FOREIGN KEY (seguido_handle) REFERENCES Conta(handle) ON DELETE CASCADE,
+    CHECK (seguidor_handle <> seguido_handle)
+);
+
+CREATE TABLE Bloquea (
+    bloqueadora_handle VARCHAR(50),
+    bloqueado_handle    VARCHAR(50),
+    PRIMARY KEY (bloqueadora_handle, bloqueado_handle),
+    FOREIGN KEY (bloqueadora_handle) REFERENCES Conta(handle) ON DELETE CASCADE,
+    FOREIGN KEY (bloqueado_handle) REFERENCES Conta(handle) ON DELETE CASCADE,
+    CHECK (bloqueadora_handle <> bloqueado_handle)
+);
+
+CREATE TABLE Curte (
+    conta_handle        VARCHAR(50),
+    tweet_id             INT,
+    data_curtida        TIMESTAMP,
+    PRIMARY KEY (conta_handle, tweet_id),
+    FOREIGN KEY (conta_handle) REFERENCES Conta(handle) ON DELETE CASCADE,
+    FOREIGN KEY (tweet_id) REFERENCES Tweet(id) ON DELETE CASCADE
+);
+
+CREATE TABLE Salva (
+    conta_handle        VARCHAR(50),
+    tweet_id             INT,
+    PRIMARY KEY (conta_handle, tweet_id),
+    FOREIGN KEY (conta_handle) REFERENCES Conta(handle) ON DELETE CASCADE,
+    FOREIGN KEY (tweet_id) REFERENCES Tweet(id) ON DELETE CASCADE
+);
+
+CREATE TABLE Menciona (
+
+     conta_handle        VARCHAR(50),
+     tweet_id             INT,
+     PRIMARY KEY (conta_handle, tweet_id),
+     FOREIGN KEY (conta_handle) REFERENCES Conta(handle) ON DELETE CASCADE,
+     FOREIGN KEY (tweet_id) REFERENCES Tweet(id) ON DELETE CASCADE
+);
+
