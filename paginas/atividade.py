@@ -1,3 +1,4 @@
+import pandas as pd
 import streamlit as st
 
 import bd
@@ -8,52 +9,51 @@ st.caption("Posts e curtidas ao longo do dia e da semana. Posts por dia são mé
 p = bd.intervalo()
 bd.exige_dados(p)
 
-CALENDARIO = "generate_series(%(ini)s::date, %(fim)s::date - 1, '1 day') AS dia"
+# Dias de calendário do período, para as médias por dia (inclui dias sem posts).
+calendario = pd.date_range(p["ini"], p["fim"] - pd.Timedelta(days=1), freq="D")
+dias_por_semana = calendario.isocalendar().day.value_counts()
+dias_uteis = int((calendario.dayofweek < 5).sum())
+dias_por_grupo = {"Dias úteis": dias_uteis, "Fim de semana": len(calendario) - dias_uteis}
 
-por_dia = bd.consulta(f"""
-    WITH dias AS (
-        SELECT extract(isodow FROM dia)::int AS dia_semana, count(*) AS n
-        FROM {CALENDARIO} GROUP BY 1
-    )
-    SELECT d.dia_semana, round(count(p.id)::numeric / d.n, 1)::float AS "Posts por dia",
-           percentile_cont(0.5) WITHIN GROUP (ORDER BY p.total_curtidas)::float AS "Mediana de curtidas"
-    FROM dias d
-    LEFT JOIN vw_post p ON p.dia_semana = d.dia_semana AND {bd.NO_PERIODO}
-    GROUP BY d.dia_semana, d.n ORDER BY 1
-""", **p)
-por_dia.insert(0, "Dia", por_dia["dia_semana"].map(lambda d: bd.DIAS[d - 1]))
+# Mediana das curtidas juntadas com $push em cada grupo.
+MEDIANA = {"$project": {"posts": 1, "mediana": bd.mediana("$c")}}
 
-por_hora = bd.consulta(f"""
-    WITH dias AS (
-        SELECT CASE WHEN extract(isodow FROM dia) <= 5 THEN 'Dias úteis' ELSE 'Fim de semana' END AS grupo,
-               count(*) AS n
-        FROM {CALENDARIO} GROUP BY 1
-    )
-    SELECT d.grupo AS "Grupo", to_char(h.hora, 'FM00') AS "Hora",
-           round(count(p.id)::numeric / d.n, 1)::float AS "Posts por dia",
-           percentile_cont(0.5) WITHIN GROUP (ORDER BY p.total_curtidas)::float AS "Mediana de curtidas"
-    FROM dias d
-    CROSS JOIN generate_series(0, 23) AS h(hora)
-    LEFT JOIN vw_post p ON p.hora = h.hora AND {bd.NO_PERIODO}
-         AND (p.dia_semana <= 5) = (d.grupo = 'Dias úteis')
-    GROUP BY d.grupo, d.n, h.hora ORDER BY d.grupo, h.hora
-""", **p)
+r = bd.um("posts", [
+    {"$match": bd.periodo(p)},
+    {"$addFields": {"dia_semana": bd.DIA_SEMANA, "hora": bd.HORA, "c": "$totais.curtidas"}},
+    {"$addFields": {"grupo": {"$cond": [{"$lte": ["$dia_semana", 5]}, "Dias úteis", "Fim de semana"]}}},
+    {"$facet": {
+        "por_dia": [{"$group": {"_id": "$dia_semana", "posts": {"$sum": 1}, "c": {"$push": "$c"}}}, MEDIANA],
+        "por_hora": [{"$group": {"_id": {"grupo": "$grupo", "hora": "$hora"}, "posts": {"$sum": 1},
+                                 "c": {"$push": "$c"}}}, MEDIANA],
+        "por_grupo": [{"$group": {"_id": "$grupo", "c": {"$push": "$c"}}}, MEDIANA],
+        "hora_pico": [{"$group": {"_id": "$hora", "n": {"$sum": 1}}}, {"$sort": {"n": -1, "_id": 1}},
+                      {"$limit": 1}],
+        "total": [{"$count": "n"}],
+    }},
+])
 
-geral = bd.consulta(f"""
-    SELECT count(*)::float / (%(fim)s::date - %(ini)s::date) AS por_dia,
-           mode() WITHIN GROUP (ORDER BY p.hora) AS hora_pico,
-           percentile_cont(0.5) WITHIN GROUP (ORDER BY p.total_curtidas)
-               FILTER (WHERE p.dia_semana <= 5) AS mediana_util,
-           percentile_cont(0.5) WITHIN GROUP (ORDER BY p.total_curtidas)
-               FILTER (WHERE p.dia_semana >= 6) AS mediana_fim
-    FROM vw_post p WHERE {bd.NO_PERIODO}
-""", **p).iloc[0]
+dia = {d["_id"]: d for d in r.por_dia}
+por_dia = pd.DataFrame([{
+    "dia_semana": d, "Dia": bd.DIAS[d - 1],
+    "Posts por dia": bd.media_diaria(dia.get(d, {}).get("posts", 0), dias_por_semana[d]),
+    "Mediana de curtidas": dia.get(d, {}).get("mediana"),
+} for d in sorted(dias_por_semana.index)])
+
+hora = {(h["_id"]["grupo"], h["_id"]["hora"]): h for h in r.por_hora}
+por_hora = pd.DataFrame([{
+    "Grupo": g, "Hora": f"{h:02d}",
+    "Posts por dia": bd.media_diaria(hora.get((g, h), {}).get("posts", 0), n),
+    "Mediana de curtidas": hora.get((g, h), {}).get("mediana"),
+} for g, n in dias_por_grupo.items() if n for h in range(24)])
+
+grupo = {g["_id"]: g["mediana"] for g in r.por_grupo}
 bd.indicadores([
     ("Dia com mais posts", por_dia.loc[por_dia["Posts por dia"].idxmax(), "Dia"]),
-    ("Hora com mais posts", f"{int(geral.hora_pico):02d}h"),
-    ("Posts por dia", bd.numero(geral.por_dia, 1)),
-    ("Mediana de curtidas em dias úteis", bd.numero(geral.mediana_util, 1)),
-    ("Mediana de curtidas no fim de semana", bd.numero(geral.mediana_fim, 1)),
+    ("Hora com mais posts", f"{r.hora_pico[0]['_id']:02d}h"),
+    ("Posts por dia", bd.numero(r.total[0]["n"] / len(calendario), 1)),
+    ("Mediana de curtidas em dias úteis", bd.numero(grupo.get("Dias úteis"), 1)),
+    ("Mediana de curtidas no fim de semana", bd.numero(grupo.get("Fim de semana"), 1)),
 ])
 
 esquerda, direita = st.columns(2)
