@@ -7,38 +7,45 @@ st.caption("Como as curtidas se distribuem entre os posts e por tipo e caracter�
 p = bd.intervalo()
 bd.exige_dados(p)
 
-m = bd.consulta(f"""
-    WITH r AS (
-        SELECT p.total_curtidas AS c, ntile(100) OVER (ORDER BY p.total_curtidas DESC) AS centil
-        FROM vw_post p WHERE {bd.NO_PERIODO}
-    )
-    SELECT avg(c) AS media,
-           percentile_cont(0.5) WITHIN GROUP (ORDER BY c) AS mediana,
-           100.0 * coalesce(sum(c) FILTER (WHERE centil = 1), 0) / nullif(sum(c), 0) AS topo_1,
-           100.0 * coalesce(sum(c) FILTER (WHERE centil <= 10), 0) / nullif(sum(c), 0) AS topo_10,
-           100.0 * coalesce(sum(c) FILTER (WHERE centil > 50), 0) / nullif(sum(c), 0) AS metade
-    FROM r
-""", **p).iloc[0]
+m = bd.um("posts", [
+    {"$match": bd.periodo(p)},
+    # Posição de cada post no ranking de curtidas, para separar o topo em centésimos.
+    {"$setWindowFields": {"sortBy": {"totais.curtidas": -1},
+                          "output": {"posicao": {"$documentNumber": {}},
+                                     "total": {"$count": {}, "window": {"documents": ["unbounded", "unbounded"]}}}}},
+    # Mesma divisão do ntile(100): os primeiros (total % 100) grupos recebem um post a mais.
+    {"$project": {"c": "$totais.curtidas", "centil": {"$let": {
+        "vars": {"q": {"$floor": {"$divide": ["$total", 100]}}, "r": {"$mod": ["$total", 100]}},
+        "in": {"$let": {"vars": {"maiores": {"$multiply": ["$$r", {"$add": ["$$q", 1]}]}}, "in": {"$cond": [
+            {"$lte": ["$posicao", "$$maiores"]},
+            {"$ceil": {"$divide": ["$posicao", {"$add": ["$$q", 1]}]}},
+            {"$add": ["$$r", {"$ceil": {"$divide": [{"$subtract": ["$posicao", "$$maiores"]}, "$$q"]}}]},
+        ]}}},
+    }}}},
+    {"$group": {"_id": None, "media": {"$avg": "$c"}, "mediana": {"$push": "$c"}, "soma": {"$sum": "$c"},
+                "topo_1": {"$sum": {"$cond": [{"$lte": ["$centil", 1]}, "$c", 0]}},
+                "topo_10": {"$sum": {"$cond": [{"$lte": ["$centil", 10]}, "$c", 0]}},
+                "metade": {"$sum": {"$cond": [{"$gt": ["$centil", 50]}, "$c", 0]}}}},
+    {"$addFields": {"mediana": bd.mediana("$mediana")}},
+])
+parte = lambda v: bd.numero(100 * v / m.soma, 1) + "%" if m.soma else "-"
 bd.indicadores([
     ("Média de curtidas", bd.numero(m.media, 1)),
     ("Mediana de curtidas", bd.numero(m.mediana, 1)),
-    ("Curtidas no 1% de posts do topo", bd.numero(m.topo_1, 1) + "%"),
-    ("Curtidas nos 10% do topo", bd.numero(m.topo_10, 1) + "%"),
-    ("Curtidas na metade de baixo", bd.numero(m.metade, 1) + "%"),
+    ("Curtidas no 1% de posts do topo", parte(m.topo_1)),
+    ("Curtidas nos 10% do topo", parte(m.topo_10)),
+    ("Curtidas na metade de baixo", parte(m.metade)),
 ])
 
-faixas = bd.consulta(f"""
-    WITH f AS (
-        SELECT p.total_curtidas AS c,
-               CASE WHEN p.total_curtidas = 0 THEN '0' WHEN p.total_curtidas < 5 THEN '1-4'
-                    WHEN p.total_curtidas < 10 THEN '5-9' WHEN p.total_curtidas < 25 THEN '10-24'
-                    WHEN p.total_curtidas < 50 THEN '25-49' WHEN p.total_curtidas < 100 THEN '50-99'
-                    WHEN p.total_curtidas < 250 THEN '100-249' ELSE '250+' END AS faixa
-        FROM vw_post p WHERE {bd.NO_PERIODO}
-    )
-    SELECT faixa AS "Curtidas no post", count(*)::int AS "Posts", sum(c)::int AS "Curtidas"
-    FROM f GROUP BY faixa ORDER BY min(c)
-""", **p)
+FAIXAS = [(0, "0"), (1, "1-4"), (5, "5-9"), (10, "10-24"), (25, "25-49"), (50, "50-99"), (100, "100-249"),
+          (250, "250+")]
+faixas = bd.agrega("posts", [
+    {"$match": bd.periodo(p)},
+    {"$bucket": {"groupBy": "$totais.curtidas", "boundaries": [b for b, _ in FAIXAS] + [10 ** 9],
+                 "output": {"Posts": {"$sum": 1}, "Curtidas": {"$sum": "$totais.curtidas"}}}},
+    {"$project": {"limite": "$_id", "Posts": "$Posts", "Curtidas": "$Curtidas"}},
+])
+faixas.insert(0, "Curtidas no post", faixas.pop("limite").map(dict(FAIXAS)))
 esquerda, direita = st.columns(2)
 with esquerda:
     st.subheader("Posts por faixa de curtidas")
@@ -50,33 +57,39 @@ with direita:
 esquerda, direita = st.columns(2)
 with esquerda:
     st.subheader("Mediana de curtidas por tipo de post")
-    tipos = bd.consulta(f"""
-        SELECT p.tipo AS "Tipo", count(*)::int AS "Posts",
-               percentile_cont(0.5) WITHIN GROUP (ORDER BY p.total_curtidas)::float AS "Mediana de curtidas",
-               percentile_cont(0.5) WITHIN GROUP (ORDER BY p.total_reposts)::float AS "Mediana de reposts",
-               percentile_cont(0.5) WITHIN GROUP (ORDER BY p.tamanho)::float AS "Caracteres (mediana)"
-        FROM vw_post p WHERE {bd.NO_PERIODO}
-        GROUP BY 1 ORDER BY 2 DESC
-    """, **p)
+    tipos = bd.agrega("posts", [
+        {"$match": bd.periodo(p)},
+        {"$group": {"_id": bd.TIPO, "Posts": {"$sum": 1},
+                    "c": {"$push": "$totais.curtidas"}, "r": {"$push": "$totais.reposts"},
+                    "t": {"$push": {"$strLenCP": "$texto"}}}},
+        {"$sort": {"Posts": -1}},
+        {"$project": {"Tipo": "$_id", "Posts": "$Posts", "Mediana de curtidas": bd.mediana("$c"),
+                      "Mediana de reposts": bd.mediana("$r"), "Caracteres (mediana)": bd.mediana("$t")}},
+    ])
     bd.barras(tipos, "Tipo", "Mediana de curtidas", altura=140)
     bd.tabela(tipos)
     st.caption("Respostas contam apenas as dirigidas a posts das contas desta amostra.")
 with direita:
     st.subheader("Mediana de curtidas por característica")
-    bd.tabela(bd.consulta(rf"""
-        WITH t AS (
-            SELECT p.total_curtidas AS c,
-                   p.texto ~* '(https?://|www\.|\.(com|org|net|edu|gov|uk|io)\y)' AS link,
-                   position('?' in p.texto) > 0 AS pergunta,
-                   position('@' in p.texto) > 0 AS mencao,
-                   EXISTS (SELECT 1 FROM mencao m WHERE m.tweet_id = p.id) AS hashtag
-            FROM vw_post p WHERE {bd.NO_PERIODO}
-        )
-        SELECT v.nome AS "O post tem", count(*) FILTER (WHERE v.tem)::int AS "Posts com",
-               percentile_cont(0.5) WITHIN GROUP (ORDER BY t.c) FILTER (WHERE v.tem)::float AS "Mediana com",
-               percentile_cont(0.5) WITHIN GROUP (ORDER BY t.c) FILTER (WHERE NOT v.tem)::float AS "Mediana sem"
-        FROM t
-        CROSS JOIN LATERAL (VALUES ('Link', t.link), ('Pergunta', t.pergunta),
-                                   ('Menção a conta', t.mencao), ('Hashtag', t.hashtag)) AS v(nome, tem)
-        GROUP BY v.nome ORDER BY v.nome
-    """, **p))
+    CARACTERISTICAS = {
+        "Link": {"$regexMatch": {"input": "$texto", "options": "i",
+                                 "regex": r"(https?://|www\.|\.(com|org|net|edu|gov|uk|io)\b)"}},
+        "Pergunta": {"$gte": [{"$indexOfCP": ["$texto", "?"]}, 0]},
+        "Menção a conta": {"$gte": [{"$indexOfCP": ["$texto", "@"]}, 0]},
+        "Hashtag": {"$gt": [{"$size": "$hashtags"}, 0]},
+    }
+    # Para cada característica, separa as curtidas dos posts com e sem ela e tira a mediana de cada lado.
+    lados = {}
+    for i, (nome, tem) in enumerate(CARACTERISTICAS.items()):
+        lados[f"com{i}"] = {"$push": {"$cond": [tem, "$totais.curtidas", "$$REMOVE"]}}
+        lados[f"sem{i}"] = {"$push": {"$cond": [tem, "$$REMOVE", "$totais.curtidas"]}}
+    bd.tabela(bd.agrega("posts", [
+        {"$match": bd.periodo(p)},
+        {"$group": {"_id": None, **lados}},
+        {"$project": {"linhas": [{"O post tem": nome, "Posts com": {"$size": f"$com{i}"},
+                                  "Mediana com": bd.mediana(f"$com{i}"), "Mediana sem": bd.mediana(f"$sem{i}")}
+                                 for i, nome in enumerate(CARACTERISTICAS)]}},
+        {"$unwind": "$linhas"},
+        {"$replaceRoot": {"newRoot": "$linhas"}},
+        {"$sort": {"O post tem": 1}},
+    ]))
