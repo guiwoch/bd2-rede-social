@@ -18,4 +18,5 @@ st.navigation([
     st.Page("paginas/contas.py", title="Contas"),
     st.Page("paginas/rede.py", title="Rede"),
     st.Page("paginas/engajamento.py", title="Engajamento"),
+    st.Page("paginas/buscas.py", title="Buscas"),
 ]).run()
