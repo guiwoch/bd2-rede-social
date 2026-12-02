@@ -3,6 +3,8 @@
 Juntas, as buscas passam pelas 15 tabelas do modelo relacional. O script
 db/compara_consultas.py executa as duas versões e confere se os resultados são iguais.
 """
+import json
+import re
 from datetime import datetime
 
 CONSULTAS = [
@@ -302,3 +304,24 @@ def executa(db, consulta):
     """Executa a versão MongoDB de uma busca e devolve as linhas com as colunas na ordem do resultado."""
     ordem = colunas(consulta)
     return [{c: doc.get(c) for c in ordem} for doc in db[consulta["colecao"]].aggregate(consulta["pipeline"])]
+
+
+def _js(valor):
+    """Valor em notação do mongosh: chaves simples sem aspas e datas como ISODate."""
+    texto = json.dumps(valor, ensure_ascii=False, separators=(", ", ": "),
+                       default=lambda d: f"ISODate:{d.isoformat()}Z")
+    texto = re.sub(r'"ISODate:([^"]+)"', r'ISODate("\1")', texto)
+    return re.sub(r'"([A-Za-z_$][\w$]*)":', r"\1:", texto)
+
+
+def mongosh(consulta):
+    """Agregação como seria digitada no mongosh, um estágio por linha."""
+    estagios = []
+    for estagio in consulta["pipeline"]:
+        (operador, argumento), = estagio.items()
+        linha = _js(estagio)
+        if len(linha) > 100 and isinstance(argumento, dict):
+            campos = ",\n".join(f"    {_js({k: v})[1:-1]}" for k, v in argumento.items())
+            linha = f"{{ {operador}: {{\n{campos}\n  }} }}"
+        estagios.append("  " + linha)
+    return f"db.{consulta['colecao']}.aggregate([\n" + ",\n".join(estagios) + "\n])"
