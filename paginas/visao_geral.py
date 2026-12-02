@@ -7,25 +7,25 @@ st.caption("Estatísticas gerais da comunidade no período selecionado.")
 p = bd.intervalo()
 bd.exige_dados(p)
 
-m = bd.consulta(f"""
-    SELECT count(*) AS posts, count(DISTINCT p.conta_handle) AS contas,
-           sum(p.total_curtidas) AS curtidas, sum(p.total_reposts) AS reposts,
-           sum(p.total_respostas) AS respostas,
-           percentile_cont(0.5) WITHIN GROUP (ORDER BY p.total_curtidas) AS mediana
-    FROM vw_post p WHERE {bd.NO_PERIODO}
-""", **p).iloc[0]
+m = bd.um("posts", [
+    {"$match": bd.periodo(p)},
+    {"$group": {"_id": None, "posts": {"$sum": 1}, "contas": {"$addToSet": "$conta"},
+                "curtidas": {"$sum": "$totais.curtidas"}, "reposts": {"$sum": "$totais.reposts"},
+                "respostas": {"$sum": "$totais.respostas"}, "mediana": {"$push": "$totais.curtidas"}}},
+    {"$addFields": {"contas": {"$size": "$contas"}, "mediana": bd.mediana("$mediana")}},
+])
 bd.indicadores([
     ("Posts", bd.numero(m.posts)), ("Contas ativas", bd.numero(m.contas)),
     ("Curtidas", bd.numero(m.curtidas)), ("Reposts", bd.numero(m.reposts)),
     ("Respostas", bd.numero(m.respostas)), ("Mediana de curtidas por post", bd.numero(m.mediana, 1)),
 ])
 
-semanal = bd.consulta(f"""
-    SELECT p.semana AS "Semana", count(*)::int AS "Posts",
-           count(DISTINCT p.conta_handle)::int AS "Contas ativas"
-    FROM vw_post p WHERE {bd.NO_PERIODO}
-    GROUP BY 1 ORDER BY 1
-""", **p)
+semanal = bd.agrega("posts", [
+    {"$match": bd.periodo(p)},
+    {"$group": {"_id": bd.SEMANA, "Posts": {"$sum": 1}, "contas": {"$addToSet": "$conta"}}},
+    {"$project": {"Semana": "$_id", "Posts": 1, "Contas ativas": {"$size": "$contas"}}},
+    {"$sort": {"Semana": 1}},
+])
 esquerda, direita = st.columns(2)
 with esquerda:
     st.subheader("Posts por semana")
@@ -36,10 +36,11 @@ with direita:
 st.caption("Apenas semanas inteiras dentro do período.")
 
 st.subheader("Posts com mais curtidas")
-bd.tabela(bd.consulta(f"""
-    SELECT left(p.texto, 140) AS "Post", p.conta_handle AS "Conta",
-           p.total_curtidas AS "Curtidas", p.total_reposts AS "Reposts",
-           p.data_publicado::date AS "Data"
-    FROM vw_post p WHERE {bd.NO_PERIODO}
-    ORDER BY p.total_curtidas DESC LIMIT 10
-""", **p))
+bd.tabela(bd.agrega("posts", [
+    {"$match": bd.periodo(p)},
+    {"$sort": {"totais.curtidas": -1, "_id": 1}},
+    {"$limit": 10},
+    {"$project": {"Post": {"$substrCP": ["$texto", 0, 140]}, "Conta": "$conta",
+                  "Curtidas": "$totais.curtidas", "Reposts": "$totais.reposts",
+                  "Data": {"$dateTrunc": {"date": "$data_publicado", "unit": "day"}}}},
+]))
