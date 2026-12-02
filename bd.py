@@ -1,12 +1,12 @@
 """Acesso ao banco, indicadores e gráficos compartilhados pelas páginas."""
-import decimal
 import os
-from datetime import timedelta
+from decimal import ROUND_HALF_UP, Decimal
+from datetime import datetime, timedelta
 
 import altair as alt
 import pandas as pd
 import streamlit as st
-from psycopg_pool import ConnectionPool
+from pymongo import MongoClient
 
 COR = "#2a78d6"
 FUNDO = "#fcfcfb"
@@ -14,49 +14,109 @@ GRADE = "#ecebe6"
 RAMPA = ["#cde2fb", "#86b6ef", "#3987e5", "#1c5cab", "#0d366b"]
 CORES_GRUPO = {"Dias úteis": "#2a78d6", "Fim de semana": "#eb6834"}
 DIAS = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]
-NO_PERIODO = "p.data_publicado >= %(ini)s AND p.data_publicado < %(fim)s"
+BANCO = "rede_social"
 
 
 @st.cache_resource
-def _pool():
-    url = os.environ.get("DATABASE_URL") or st.secrets["DATABASE_URL"]
-    # check descarta conexões encerradas enquanto o banco na nuvem estava suspenso.
-    return ConnectionPool(url, min_size=1, max_size=4, check=ConnectionPool.check_connection,
-                          kwargs={"autocommit": True})
+def _banco():
+    url = os.environ.get("MONGODB_URI") or st.secrets["MONGODB_URI"]
+    return MongoClient(url, appname="painel-rede-social")[BANCO]
 
 
 @st.cache_data(ttl=600, show_spinner="Consultando o banco...")
-def consulta(sql, **params):
-    with _pool().connection() as conexao, conexao.cursor() as cursor:
-        cursor.execute(sql, params)
-        colunas = [c.name for c in cursor.description]
-        df = pd.DataFrame(cursor.fetchall(), columns=colunas)
+def agrega(colecao, pipeline):
+    """Executa uma agregação e devolve o resultado como DataFrame, sem o _id."""
+    df = pd.DataFrame(list(_banco()[colecao].aggregate(pipeline, allowDiskUse=True)))
+    if "_id" in df.columns:
+        df = df.drop(columns="_id")
     for coluna in df.columns:
-        if df[coluna].map(lambda v: isinstance(v, decimal.Decimal)).any():
-            df[coluna] = pd.to_numeric(df[coluna])
+        # Datas sem horário (dia ou semana) aparecem como data, como no restante do painel.
+        if pd.api.types.is_datetime64_any_dtype(df[coluna]) and (df[coluna].dt.normalize() == df[coluna]).all():
+            df[coluna] = df[coluna].dt.date
     return df
 
 
+def um(colecao, pipeline):
+    """Primeira linha de uma agregação que devolve um único documento."""
+    df = agrega(colecao, pipeline)
+    return df.iloc[0] if len(df) else pd.Series(dtype=object)
+
+
+# ================= Expressões reutilizadas pelas páginas =================
+
+def periodo(p):
+    """Filtro de posts publicados no período [ini, fim)."""
+    return {"data_publicado": {"$gte": p["ini"], "$lt": p["fim"]}}
+
+
+def mediana(lista):
+    """Mediana exata de uma lista, com interpolação como o percentile_cont(0.5) do SQL.
+
+    O $median do MongoDB só tem o método aproximado; aqui a lista é ordenada e a mediana
+    é a média dos dois valores centrais (ou o valor central, quando o tamanho é ímpar).
+    Em um $group, junte os valores com $push e aplique esta expressão no estágio seguinte.
+    """
+    meio = lambda arredonda: {"$arrayElemAt": ["$$ordenada", {arredonda: {"$divide": [
+        {"$subtract": [{"$size": "$$ordenada"}, 1]}, 2]}}]}
+    return {"$let": {"vars": {"ordenada": {"$sortArray": {"input": lista, "sortBy": 1}}},
+                     "in": {"$cond": [{"$eq": [{"$size": "$$ordenada"}, 0]}, None,
+                                      {"$avg": [meio("$floor"), meio("$ceil")]}]}}}
+
+
+def media_diaria(total, dias):
+    """total / dias com uma casa, arredondando meios para cima como o round do SQL."""
+    return float((Decimal(int(total)) / Decimal(int(dias))).quantize(Decimal("0.1"), ROUND_HALF_UP))
+
+
+SEMANA = {"$dateTrunc": {"date": "$data_publicado", "unit": "week", "startOfWeek": "monday"}}
+DIA_SEMANA = {"$isoDayOfWeek": "$data_publicado"}
+HORA = {"$hour": "$data_publicado"}
+TIPO = {"$switch": {"branches": [
+    {"case": {"$ne": [{"$ifNull": ["$respondido_id", None]}, None]}, "then": "Resposta"},
+    {"case": {"$ne": [{"$ifNull": ["$original_id", None]}, None]}, "then": "Citação"},
+], "default": "Original"}}
+
+# Curtidas da comunidade em posts de outras contas, uma por documento.
+CURTIDAS_DE_OUTROS = [
+    {"$unwind": "$curtidas"},
+    {"$match": {"$expr": {"$ne": ["$curtidas.conta", "$conta"]}}},
+]
+
+# Seguidores de cada conta: as contas cuja lista "seguindo" contém o handle.
+COM_SEGUIDORES = [
+    {"$lookup": {"from": "contas", "localField": "_id", "foreignField": "seguindo",
+                 "pipeline": [{"$project": {"_id": 1}}], "as": "seguidores"}},
+    {"$addFields": {"seguidores": "$seguidores._id"}},
+    {"$addFields": {"mutuos": {"$setIntersection": ["$seguidores", "$seguindo"]}}},
+]
+
+
 def limites():
-    linha = consulta("SELECT min(data_publicado)::date AS ini, max(data_publicado)::date AS fim FROM tweet").iloc[0]
-    return linha["ini"], linha["fim"]
+    linha = um("posts", [{"$group": {"_id": None, "ini": {"$min": "$data_publicado"},
+                                     "fim": {"$max": "$data_publicado"}}}])
+    return pd.Timestamp(linha["ini"]).date(), pd.Timestamp(linha["fim"]).date()
 
 
 def intervalo():
-    """Período escolhido na barra lateral, como [ini, fim) para filtrar timestamps."""
+    """Período escolhido na barra lateral, como [ini, fim) para filtrar datas e horas."""
     ini, fim = limites()
     escolhido = st.session_state.get("periodo", (ini, fim))
     if len(escolhido) == 2:
         ini, fim = escolhido
     elif len(escolhido) == 1:
         ini = escolhido[0]
-    return {"ini": ini, "fim": fim + timedelta(days=1)}
+    return {"ini": datetime(ini.year, ini.month, ini.day),
+            "fim": datetime(fim.year, fim.month, fim.day) + timedelta(days=1)}
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _total_posts(p):
+    return _banco()["posts"].count_documents(periodo(p))
 
 
 def exige_dados(p):
     """Interrompe a página com um aviso quando o período não tem posts."""
-    total = consulta(f"SELECT count(*) AS n FROM vw_post p WHERE {NO_PERIODO}", **p).iloc[0]["n"]
-    if total == 0:
+    if _total_posts(p) == 0:
         st.info("Nenhum post neste período. Ajuste o período na barra lateral.")
         st.stop()
 
