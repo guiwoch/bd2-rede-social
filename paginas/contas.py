@@ -7,24 +7,21 @@ st.caption("Volume e engajamento por conta no período. Seguidores contam apenas
 p = bd.intervalo()
 bd.exige_dados(p)
 
-ranking = bd.consulta(f"""
-    WITH posts AS (
-        SELECT p.conta_handle, count(*) AS n, sum(p.total_curtidas) AS curtidas,
-               sum(p.total_reposts) AS reposts, sum(p.total_respostas) AS respostas,
-               percentile_cont(0.5) WITHIN GROUP (ORDER BY p.total_curtidas) AS mediana
-        FROM vw_post p WHERE {bd.NO_PERIODO}
-        GROUP BY p.conta_handle
-    ),
-    seguidores AS (SELECT seguido_handle AS conta_handle, count(*) AS n FROM segue GROUP BY 1)
-    SELECT c.handle AS "Conta", posts.n::int AS "Posts",
-           coalesce(se.n, 0)::int AS "Seguidores",
-           posts.curtidas::int AS "Curtidas", posts.reposts::int AS "Reposts", posts.respostas::int AS "Respostas",
-           posts.mediana::float AS "Mediana de curtidas"
-    FROM conta c
-    JOIN posts ON posts.conta_handle = c.handle
-    LEFT JOIN seguidores se ON se.conta_handle = c.handle
-    ORDER BY "Curtidas" DESC
-""", **p)
+# Posts do período agrupados por conta, com os seguidores de cada conta.
+POR_CONTA = [
+    {"$match": bd.periodo(p)},
+    {"$group": {"_id": "$conta", "n": {"$sum": 1}, "c": {"$push": "$totais.curtidas"},
+                "reposts": {"$sum": "$totais.reposts"}, "respostas": {"$sum": "$totais.respostas"}}},
+    {"$lookup": {"from": "contas", "localField": "_id", "foreignField": "seguindo",
+                 "pipeline": [{"$project": {"_id": 1}}], "as": "seguidores"}},
+]
+
+ranking = bd.agrega("posts", POR_CONTA + [
+    {"$project": {"Conta": "$_id", "Posts": "$n", "Seguidores": {"$size": "$seguidores"},
+                  "Curtidas": {"$sum": "$c"}, "Reposts": "$reposts", "Respostas": "$respostas",
+                  "Mediana de curtidas": bd.mediana("$c")}},
+    {"$sort": {"Curtidas": -1, "Conta": 1}},
+])
 
 total = ranking["Curtidas"].sum()
 parte = 100 * ranking["Curtidas"].head(10).sum() / total if total else None
@@ -41,21 +38,19 @@ with esquerda:
     bd.barras(ranking.head(10), "Conta", "Curtidas", altura=300)
 with direita:
     st.subheader("Mediana de curtidas por faixa de seguidores")
-    faixas = bd.consulta(f"""
-        WITH s AS (
-            SELECT c.handle, count(x.seguidor_handle) AS n
-            FROM conta c LEFT JOIN segue x ON x.seguido_handle = c.handle
-            GROUP BY c.handle
-        )
-        SELECT CASE WHEN s.n < 10 THEN '0-9' WHEN s.n < 25 THEN '10-24' WHEN s.n < 50 THEN '25-49'
-                    WHEN s.n < 100 THEN '50-99' ELSE '100+' END AS "Seguidores",
-               count(DISTINCT s.handle)::int AS "Contas", count(*)::int AS "Posts",
-               percentile_cont(0.5) WITHIN GROUP (ORDER BY p.total_curtidas)::float AS "Mediana de curtidas"
-        FROM vw_post p
-        JOIN s ON s.handle = p.conta_handle
-        WHERE {bd.NO_PERIODO}
-        GROUP BY 1 ORDER BY min(s.n)
-    """, **p)
+    faixas = bd.agrega("posts", POR_CONTA + [
+        {"$addFields": {"s": {"$size": "$seguidores"}}},
+        {"$addFields": {"faixa": {"$switch": {"branches": [
+            {"case": {"$lt": ["$s", 10]}, "then": "0-9"}, {"case": {"$lt": ["$s", 25]}, "then": "10-24"},
+            {"case": {"$lt": ["$s", 50]}, "then": "25-49"}, {"case": {"$lt": ["$s", 100]}, "then": "50-99"},
+        ], "default": "100+"}}}},
+        {"$unwind": "$c"},
+        {"$group": {"_id": "$faixa", "ordem": {"$min": "$s"}, "contas": {"$addToSet": "$_id"},
+                    "Posts": {"$sum": 1}, "c": {"$push": "$c"}}},
+        {"$sort": {"ordem": 1}},
+        {"$project": {"Seguidores": "$_id", "Contas": {"$size": "$contas"}, "Posts": "$Posts",
+                      "Mediana de curtidas": bd.mediana("$c")}},
+    ])
     bd.colunas(faixas, "Seguidores", "Mediana de curtidas", altura=300)
     bd.ver_tabela(faixas)
 
@@ -65,11 +60,9 @@ bd.tabela(ranking)
 st.divider()
 st.header("Detalhe da conta")
 conta = st.selectbox("Conta", ranking["Conta"])
-filtro = {"conta": conta, **p}
+da_conta = {**bd.periodo(p), "conta": conta}
 
-perfil = bd.consulta("""
-    SELECT c.nome_exibicao, c.bio FROM conta c WHERE c.handle = %(conta)s
-""", conta=conta).iloc[0]
+perfil = bd.um("contas", [{"$match": {"_id": conta}}, {"$project": {"nome_exibicao": 1, "bio": 1}}])
 linha = ranking[ranking["Conta"] == conta].iloc[0]
 st.write(f"**{perfil.nome_exibicao}** (@{conta}). {perfil.bio or ''}")
 bd.indicadores([
@@ -81,32 +74,35 @@ bd.indicadores([
 esquerda, direita = st.columns([3, 1])
 with esquerda:
     st.subheader("Posts por semana")
-    semanas = bd.consulta(f"""
-        SELECT p.semana AS "Semana", count(*)::int AS "Posts"
-        FROM vw_post p
-        WHERE p.conta_handle = %(conta)s AND {bd.NO_PERIODO}
-        GROUP BY 1 ORDER BY 1
-    """, **filtro)
+    semanas = bd.agrega("posts", [
+        {"$match": da_conta},
+        {"$group": {"_id": bd.SEMANA, "Posts": {"$sum": 1}}},
+        {"$sort": {"_id": 1}},
+        {"$project": {"Semana": "$_id", "Posts": "$Posts"}},
+    ])
     bd.linha(bd.completar_semanas(semanas, "Semana", "Posts", p), "Semana", "Posts", altura=240)
 with direita:
     st.subheader("Hashtags mais usadas")
-    hashtags = bd.consulta(f"""
-        SELECT m.texto_hashtag AS "Hashtag", count(*)::int AS "Posts"
-        FROM mencao m
-        JOIN vw_post p ON p.id = m.tweet_id
-        WHERE p.conta_handle = %(conta)s AND {bd.NO_PERIODO}
-        GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 8
-    """, **filtro)
+    hashtags = bd.agrega("posts", [
+        {"$match": da_conta},
+        {"$unwind": "$hashtags"},
+        {"$group": {"_id": "$hashtags.texto", "Posts": {"$sum": 1}}},
+        {"$sort": {"Posts": -1, "_id": 1}},
+        {"$limit": 8},
+        {"$project": {"Hashtag": "$_id", "Posts": "$Posts"}},
+    ])
     if hashtags.empty:
         st.info("Esta conta não usou hashtags no período.")
     else:
         bd.tabela(hashtags)
 
 st.subheader("Posts com mais curtidas")
-bd.tabela(bd.consulta(f"""
-    SELECT left(p.texto, 160) AS "Post", p.tipo AS "Tipo", p.data_publicado::date AS "Data",
-           p.total_curtidas AS "Curtidas", p.total_reposts AS "Reposts", p.total_respostas AS "Respostas"
-    FROM vw_post p
-    WHERE p.conta_handle = %(conta)s AND {bd.NO_PERIODO}
-    ORDER BY p.total_curtidas DESC LIMIT 10
-""", **filtro))
+bd.tabela(bd.agrega("posts", [
+    {"$match": da_conta},
+    {"$sort": {"totais.curtidas": -1, "_id": 1}},
+    {"$limit": 10},
+    {"$project": {"Post": {"$substrCP": ["$texto", 0, 160]}, "Tipo": bd.TIPO,
+                  "Data": {"$dateTrunc": {"date": "$data_publicado", "unit": "day"}},
+                  "Curtidas": "$totais.curtidas", "Reposts": "$totais.reposts",
+                  "Respostas": "$totais.respostas"}},
+]))
